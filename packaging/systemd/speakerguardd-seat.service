@@ -5,6 +5,13 @@ Documentation=https://github.com/aurora-silicon/speakerguardd/blob/v2/docs/NEW-P
 # speakers, is active on seat0: move the speakers to it. Where nobody was
 # provisioned (a Mac with several users before the first login), a login
 # restarts the supervisor, which provisions for that user.
+# The .path fires on every rewrite of logind's seat file, and a greeter that
+# crashes and restarts rewrites it several times a second. A run only acts
+# when the seat0 host changes, so repeated runs are harmless; with the default
+# start limit a burst would fail speakerguardd-seat.path with
+# unit-start-limit-hit, and seat0 would stop being followed until the next boot.
+StartLimitIntervalSec=0
+
 [Service]
 Type=oneshot
 ExecCondition=/usr/libexec/speakerguardd/speakerguardd-gate prepare
