@@ -610,6 +610,7 @@ class Seat(Base):
 
 
 REAL_SEAT0_USER = prov.seat0_user
+REAL_REFRESH_SEAT = prov.refresh_seat_session
 
 
 class Handover(Base):
@@ -896,6 +897,139 @@ class Handover(Base):
 
     def conf_for(self, user, uid):
         return prov.rehost_conf(open(self.p.conf).read(), user, uid)
+
+
+class HandoverStoppedSockets(Base):
+    """Sockets stopped on a closing user (logout -> greeter handover) must be
+    re-opened if the user logs back in before systemd --user exits."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls, self.session = [], []
+        self.seat = ["gdm-greeter", "greeter", 5]
+        self.users = {"gdm-greeter": 60578, "alice": 1000, "bob": 1001}
+        self.managers = {
+            "alice": FakeUserManager(active={"pipewire.socket", "pipewire-pulse.socket"}),
+            "gdm-greeter": FakeUserManager(active=prov.SESSION_UNITS),
+            "bob": FakeUserManager(active=prov.SESSION_UNITS),
+        }
+        self.user_states = {"alice": "closing", "gdm-greeter": "active", "bob": "active"}
+        self.patch(prov, "by_name", lambda n: types.SimpleNamespace(
+            pw_name=n, pw_uid=self.users[n], pw_gid=1, pw_dir="/x",
+            pw_shell="/usr/bin/nologin" if n == "gdm-greeter" else "/bin/bash") if n in self.users else None)
+        self.patch(prov, "_seat0_active_session", lambda: tuple(self.seat) if self.seat else None)
+        self.patch(prov, "seat0_user", REAL_SEAT0_USER)
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.patch(prov, "unit_state", lambda u: ("active", False, 77))
+        self.patch(prov, "refresh_session", lambda p, u, c, g: self.session.append(("refresh", u)))
+        self.patch(prov, "session_restart", lambda p, u, g: self.session.append(("session-restart", u)))
+        self.patch(prov, "late_session", lambda uid: os.path.join(self.t, f"late-{uid}"))
+        self.patch(prov, "refresh_seat_session", lambda *a, **k: self.session.append(("seat-refresh", a[1])))
+        self.patch(prov, "user_systemctl", lambda u, *a, timeout=60: self.managers[u](u, *a, timeout=timeout))
+        self.patch(prov.time, "monotonic", lambda: self.managers["alice"].now)
+        self.patch(prov.time, "sleep", lambda s: setattr(self.managers["alice"], "now", self.managers["alice"].now + s))
+        self.patch(prov.subprocess, "run", self._run)
+        for d in (self.p.etc, self.p.state, self.p.graph, self.p.mic_graph, self.p.spatial_graph):
+            os.makedirs(d, exist_ok=True)
+        rec = {"time": "now", "board": "j413", "kernel": "k", "aid": "AID13", "macos_build": "B",
+               "params_sha256": "0" * 64, "seat_how": "last seat0 user"}
+        prov.write_atomic(self.p.conf, prov.conf_text(rec, "j413", "alice", 1000, "AppleJ413", 1, self.p, ""))
+        prov.write_atomic(self.p.graph_state, "result=pass\nuser=alice\ndigest=d\nchanged_us=1\nvoicing_pre=true\n")
+        prov.write_atomic(self.p.mic_state, "result=pass\nuser=alice\nuid=1000\nchain=c\n")
+        prov.write_atomic(self.p.spatial_state, "result=pass\nuser=alice\nuid=1000\nsha256=s\n")
+
+    def _run(self, cmd, **kw):
+        self.calls.append(cmd)
+        if cmd[:2] == ["loginctl", "show-user"]:
+            return prov.subprocess.CompletedProcess(cmd, 0, self.user_states.get(cmd[2], "closing") + "\n", "")
+        return prov.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def seat_event(self):
+        self.calls.clear()
+        self.session.clear()
+        self.assertEqual(prov.cmd_seat(self.args("seat", unit="speakerguardd-v2.service"), self.p), 0)
+
+    def test_closing_logout_restores_stopped_sockets_on_quick_relogin(self):
+        # alice logs out (State=closing); greeter takes seat0 and stops alice's sockets
+        self.seat_event()
+        alice = self.managers["alice"]
+        self.assertEqual(alice.state["pipewire.socket"], "inactive")
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "inactive")
+        self.assertFalse(os.path.exists(self.p.session_stopped))
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket,pipewire-pulse.socket"})
+        # alice logs back in within UserStopDelaySec: pipewire.service pulls in
+        # pipewire.socket, while pipewire-pulse.socket stays inactive.
+        alice.state["pipewire.socket"] = "active"
+        alice.calls.clear()
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        starts = [c[1] for c in alice.calls if c[1][0] == "start"]
+        self.assertEqual(starts, [("start", "--no-block", "pipewire-pulse.socket")])
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "active")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
+    def test_closing_logout_fresh_user_manager_is_noop(self):
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket,pipewire-pulse.socket"})
+        # systemd --user exited and restarted fresh on a later login: both sockets are already active
+        alice = self.managers["alice"]
+        alice.state["pipewire.socket"] = "active"
+        alice.state["pipewire-pulse.socket"] = "active"
+        alice.calls.clear()
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        self.assertEqual([c[1] for c in alice.calls if c[1][0] == "start"], [])
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
+    def test_closing_logout_does_not_enable_unused_pulse_socket(self):
+        self.managers["alice"] = FakeUserManager(active={"pipewire.socket"})
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket"})
+        alice = self.managers["alice"]
+        alice.state["pipewire.socket"] = "active"
+        alice.calls.clear()
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        self.assertEqual([c[1] for c in alice.calls if c[1][0] == "start"], [])
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "inactive")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
+    def test_stopped_sockets_prunes_dead_uids_and_retries_after_unreachable_bus(self):
+        # Simulate /run/user with alice (1000) alive and an old greeter (60578) gone
+        os.makedirs(os.path.join(self.p.run_user, "1000"), exist_ok=True)
+        prov.write_atomic(self.p.sockets_stopped, "60578=pipewire.socket,pipewire-pulse.socket\n")
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket,pipewire-pulse.socket"})
+        # On quick re-login while alice's user bus is momentarily unreachable, keep the record
+        alice = self.managers["alice"]
+        alice.session = False
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket,pipewire-pulse.socket"})
+        # Once the bus is reachable, refresh_seat_session restores the socket and clears the record
+        alice.session = True
+        alice.state["pipewire.socket"] = "active"
+        alice.calls.clear()
+        self.patch(prov, "refresh_seat_session", REAL_REFRESH_SEAT)
+        self.patch(prov, "expected_seat_alsa_nodes", lambda *a, **k: [])
+        self.seat_event()
+        self.assertEqual([c[1] for c in alice.calls if c[1][0] == "start"],
+                         [("start", "--no-block", "pipewire-pulse.socket")])
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "active")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
+    def test_active_background_user_restarts_without_sockets_record(self):
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["bob", "user", 9]
+        self.seat_event()
+        alice = self.managers["alice"]
+        self.assertEqual(alice.state["pipewire.socket"], "active")
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "active")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
 
 
 class SeatSessionRefresh(Base):
