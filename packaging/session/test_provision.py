@@ -161,7 +161,7 @@ class Base(unittest.TestCase):
         os.environ["XDG_STATE_HOME"] = os.path.join(self.t, "state")
         # The live machine's card, seat and users are stand-ins.
         self.patch(prov, "find_card", lambda hw, want, wait, **kw: (0, want))
-        self.patch(prov, "speaker_pcm", lambda idx: 1)
+        self.patch(prov.wiring, "speaker_devices", lambda idx, *args: {"speaker_dev": 1, "sense_dev": 2})
         self.patch(prov, "seat0_user", lambda rng: None)
         self.patch(prov, "autologin_user", lambda etc: None)
         self.patch(prov, "regular_users", lambda rng: [ME.pw_name])
@@ -215,8 +215,9 @@ class Base(unittest.TestCase):
         """What a deferred switch test must bind, as speakerguardd-selfcheck's
         deferral_text() writes it: the record version, every BOUND field and
         the card id."""
-        rec = dict(board="j316", wiring="w1", audio="a1", card="AppleJ316", params_sha256=prov.sha256_file(self.p.params))
-        rec.update({k: v for k, v in kw.items() if k in ("board", "wiring", "audio", "card", "params_sha256")})
+        rec = dict(board="j316", wiring="w1", audio="a1", card="AppleJ316", speaker_dev=1, sense_dev=2,
+                   params_sha256=prov.sha256_file(self.p.params))
+        rec.update({k: v for k, v in kw.items() if k in ("board", "wiring", "audio", *prov.wiring.SPEAKER_ENDPOINT_FIELDS, "params_sha256")})
         sc = load("sc", "speakerguardd-selfcheck")
         text = sc.deferral_text(rec, kw.get("kernel", os.uname().release))
         if "version" in kw:
@@ -288,7 +289,7 @@ class Provision(Base):
         self.assertEqual(live, (2, "AppleJ316Live"))
         fx = gen.fixture("j316")
         w = wiring.derive(fx["hw"], fx["tuning"])
-        text = gen.pipewire_conf(w["key"], dict(wiring.describe(fx["hw"], w, live), board="j316s"),
+        text = gen.pipewire_conf(w["key"], dict(wiring.describe(fx["hw"], w, live), board="j316s", **gen.FIXTURE_DEVICES),
                                  (w["unit_channels"], w["sense_ports"], w["hash"]), "test", voicing_pre=False)
         self.assertIn("hw:CARD=AppleJ316Live,", text)
 
@@ -431,6 +432,20 @@ class Provision(Base):
         self.assertEqual(prov.read_kv(self.p.conf)["SGV2_TUNING"], b)
         self.assertEqual(self.run_(bundle=os.path.join(self.t, "absent")), 1)
         self.assertEqual(self.run_(bundle=os.path.join(self.t, "a b")), 1)
+
+
+class SeatMovesMeanwhile(Base):
+    def test_seat0_changing_during_the_wait_for_the_card(self):
+        me = pwd.getpwuid(os.getuid()).pw_name
+        who = ["nobody"]
+        self.patch(prov, "resolve_seat_user", lambda *a, **k: (who[0], "seat0"))
+
+        def card(hw, want, wait, **k):
+            who[0] = me
+            return 0, want
+        self.patch(prov, "find_card", card)
+        self.assertEqual(self.run_(), 0)
+        self.assertEqual(prov.read_kv(self.p.conf)["SGV2_USER"], me)
 
 
 class Seat(Base):
@@ -592,6 +607,429 @@ class Seat(Base):
             fh.write("# x\nUID_MIN                  1000\nUID_MAX 59999\n")
         self.assertEqual(prov.uid_range(f), (1000, 59999))
         self.assertEqual(prov.uid_range(os.path.join(self.t, "absent")), (1000, 60000))
+
+
+REAL_SEAT0_USER = prov.seat0_user
+REAL_REFRESH_SEAT = prov.refresh_seat_session
+
+
+class Handover(Base):
+    """The speakers move between the login screen's greeter and the login on
+    seat0, without provisioning again."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls, self.session = [], []
+        self.seat = ["gdm-greeter", "greeter", 5]
+        self.users = {"gdm-greeter": 60578, "alice": 1000, "bob": 1001}
+        self.patch(prov, "by_name", lambda n: types.SimpleNamespace(
+            pw_name=n, pw_uid=self.users[n], pw_gid=1, pw_dir="/x",
+            pw_shell="/usr/bin/nologin" if n == "gdm-greeter" else "/bin/bash") if n in self.users else None)
+        self.patch(prov, "_seat0_active_session", lambda: tuple(self.seat) if self.seat else None)
+        self.patch(prov, "seat0_user", REAL_SEAT0_USER)
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.unit = ("active", False, 77)
+        self.patch(prov, "unit_state", lambda u: self.unit)
+        self.patch(prov.subprocess, "run", lambda c, **k: self.calls.append(c) or
+                   prov.subprocess.CompletedProcess(c, 0, "", ""))
+        self.stuck = []
+        self.patch(prov, "session_stop", lambda p, u, *a: self.session.append(("stop", u, self.conf()["SGV2_USER"])) or
+                   {"stopped": [], "killed": [], "stuck": self.stuck, "seconds": 0.0})
+        self.patch(prov, "session_start", lambda p, g, wait=0: self.session.append(("start",)) or [])
+        self.patch(prov, "refresh_session", lambda p, u, c, g: self.session.append(("refresh", u)))
+        self.patch(prov, "session_restart", lambda p, u, g: self.session.append(("session-restart", u)))
+        self.late = os.path.join(self.t, "late")
+        self.patch(prov, "late_session", lambda uid: self.late)
+        self.patch(prov, "refresh_seat_session", lambda *a, **k: self.session.append(("seat-refresh", a[1])))
+        for d in (self.p.etc, self.p.state, self.p.graph, self.p.mic_graph, self.p.spatial_graph):
+            os.makedirs(d, exist_ok=True)
+        rec = {"time": "now", "board": "j413", "kernel": "k", "aid": "AID13", "macos_build": "B",
+               "params_sha256": "0" * 64, "seat_how": "last seat0 user"}
+        prov.write_atomic(self.p.conf, prov.conf_text(rec, "j413", "alice", 1000, "AppleJ413", 1, self.p, ""))
+        prov.write_atomic(self.p.graph_state, "result=pass\nuser=alice\ndigest=d\nchanged_us=1\nvoicing_pre=true\n")
+        prov.write_atomic(self.p.mic_state, "result=pass\nuser=alice\nuid=1000\nchain=c\n")
+        prov.write_atomic(self.p.spatial_state, "result=pass\nuser=alice\nuid=1000\nsha256=s\n")
+
+    def conf(self):
+        return prov.read_kv(self.p.conf)
+
+    def restarts(self):
+        return [c for c in self.calls if c[:2] == ["systemctl", "restart"]]
+
+    def seat_event(self, pinned=None):
+        if pinned:
+            prov.write_atomic(self.p.override, f"SGV2_SEAT_USER={pinned}\n")
+        self.calls.clear()
+        self.session.clear()
+        self.assertEqual(prov.cmd_seat(self.args("seat", unit="speakerguardd-v2.service"), self.p), 0)
+
+    ONLY_SUPERVISOR = ["systemctl", "restart", "--job-mode=ignore-dependencies", "speakerguardd-v2.service"]
+
+    def test_greeter_login_logout(self):
+        before = open(self.p.conf).read()
+        self.seat_event()
+        c = self.conf()
+        self.assertEqual((c["SGV2_USER"], c["SGV2_UID"]), ("gdm-greeter", "60578"))
+        self.assertEqual(c["SGV2_ARGS"], f"--card AppleJ413 --pcm 1 --uid 60578 --params {self.p.params}")
+        self.assertEqual(self.restarts(), [self.ONLY_SUPERVISOR])
+        # the old host let go while the configuration was still its own
+        self.assertEqual(self.session[0], ("stop", "alice", "alice"))
+        self.assertIn(("refresh", "gdm-greeter"), self.session)
+        st = prov.read_kv(self.p.graph_state)
+        self.assertEqual((st["result"], st["user"], st["digest"], st["voicing_pre"]), ("pass", "gdm-greeter", "d", "true"))
+        self.assertGreater(int(st["changed_us"]), 1)
+        self.assertEqual(prov.read_kv(self.p.spatial_state)["uid"], "60578")
+        # the microphone stays the last login's, and the greeter is never remembered as one
+        self.assertEqual(prov.read_kv(self.p.mic_state)["uid"], "1000")
+        self.assertFalse(os.path.exists(self.p.seat_last))
+        self.assertFalse(os.path.exists(self.p.handover))
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        self.assertEqual(self.session[0], ("stop", "gdm-greeter", "gdm-greeter"))
+        self.assertEqual(self.restarts(), [self.ONLY_SUPERVISOR])
+        strip = lambda t: prov.re.sub(r"(?m)seat user .*$", "", t)  # noqa: E731
+        self.assertEqual(strip(open(self.p.conf).read()), strip(before))
+        self.assertEqual(open(self.p.seat_last).read(), "alice\n")
+        self.seat[:] = ["gdm-greeter", "greeter", 12]
+        self.seat_event()
+        self.assertEqual(self.conf()["SGV2_UID"], "60578")
+
+    def test_the_host_that_has_them_keeps_them(self):
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        self.assertEqual((self.restarts(), self.session), ([], [("seat-refresh", "alice")]))
+
+    def test_a_second_login_takes_the_microphone_too(self):
+        self.seat[:] = ["bob", "user", 9]
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.mic_state)["uid"], "1001")
+        self.assertEqual(prov.read_kv(self.p.mic_state)["chain"], "c")
+
+    def test_a_greeter_with_another_dynamic_uid(self):
+        self.seat_event()
+        self.users["gdm-greeter"] = 60579
+        self.seat_event()
+        self.assertEqual(self.conf()["SGV2_UID"], "60579")
+
+    def test_unprovisioned_greeter_gets_nothing(self):
+        for state, conf in (("fail", True), ("off", True), ("pass", False)):
+            prov.write_atomic(self.p.graph_state, f"result={state}\nuser=alice\n")
+            if not conf:
+                prov.unlink(self.p.conf)
+            before = os.path.exists(self.p.conf) and open(self.p.conf).read()
+            self.seat_event()
+            self.assertEqual((self.restarts(), self.session), ([], []))
+            self.assertEqual(os.path.exists(self.p.conf) and open(self.p.conf).read(), before)
+        # a regular user's login there provisions, as before
+        self.seat[:] = ["bob", "user", 9]
+        self.seat_event()
+        self.assertEqual(self.restarts(), [["systemctl", "restart", "--no-block", "speakerguardd-v2.service"]])
+
+    def test_a_pinned_seat_user_keeps_the_speakers(self):
+        self.seat_event(pinned="alice")
+        self.assertEqual((self.conf()["SGV2_USER"], self.restarts()), ("alice", []))
+
+    def test_boot_before_the_switch_test(self):
+        # the supervisor's own start is queued behind the test: it reads the new configuration
+        prov.write_atomic(self.p.graph_state, "result=pending\n")
+        self.unit = ("inactive", True, 0)
+        self.seat_event()
+        self.assertEqual(self.conf()["SGV2_USER"], "gdm-greeter")
+        self.assertEqual(self.restarts(), [])
+        self.assertNotIn(("refresh", "gdm-greeter"), self.session)
+
+    def test_boot_with_the_supervisor_in_its_start(self):
+        # in its start checks (no main process yet) it reads the new configuration; past them it must restart
+        self.unit = ("activating", True, 0)
+        self.seat_event()
+        self.assertEqual((self.conf()["SGV2_USER"], self.restarts()), ("gdm-greeter", []))
+        self.seat[:] = ["alice", "user", 9]
+        self.unit = ("activating", True, 77)
+        self.seat_event()
+        self.assertEqual(self.restarts(), [self.ONLY_SUPERVISOR])
+
+    def test_an_old_host_that_will_not_stop_keeps_them(self):
+        self.stuck = ["pipewire.service"]
+        self.seat_event()
+        self.assertEqual(self.conf()["SGV2_USER"], "alice")
+        self.assertEqual(self.restarts(), [])
+        self.assertEqual(self.session, [("stop", "alice", "alice"), ("start",)])
+        self.assertFalse(os.path.exists(self.p.handover))
+
+    def test_seat0_changing_meanwhile_is_seen(self):
+        real = prov.refresh_session
+        self.patch(prov, "refresh_session", lambda *a: (real(*a), self.seat.__setitem__(slice(None), ["alice", "user", 9])))
+        self.seat_event()
+        self.assertEqual(self.conf()["SGV2_USER"], "alice")
+
+    def test_conf_that_is_not_the_generated_shape_is_refused(self):
+        for bad in ("SGV2_USER=a\nSGV2_UID=1\n", 'SGV2_USER=a\nSGV2_USER=b\nSGV2_UID=1\nSGV2_ARGS="--uid 1 --params x"\n'):
+            with self.assertRaises(prov.Failed):
+                prov.rehost_conf(bad, "alice", 1000)
+        with self.assertRaises(prov.Failed):
+            prov.rehost_conf(open(self.p.conf).read(), 'x" y', 1000)
+
+    def test_greeters_by_session_class(self):
+        self.assertEqual(prov.seat0_greeter(), "gdm-greeter")
+        self.assertIsNone(prov.seat0_user((1000, 60000)))
+        self.seat[:] = ["root", "greeter", 1]
+        self.users["root"] = 0
+        self.assertIsNone(prov.seat0_greeter())
+        self.seat[:] = ["alice", "user", 1]
+        self.assertIsNone(prov.seat0_greeter())
+
+    def test_the_new_session_waits_for_the_move(self):
+        me = os.getuid()
+        self.users["alice"], self.users["zed"] = 424242, me
+        prov.write_atomic(self.p.conf, self.conf_for("alice", 424242))
+        self.seat[:] = ["zed", "user", 9]
+        naps = []
+
+        def nap(s):
+            naps.append(s)
+            if len(naps) == 3:
+                prov.write_atomic(self.p.handover, "zed\n")
+                prov.write_atomic(self.p.conf, self.conf_for("zed", me))
+            if len(naps) == 6:
+                prov.unlink(self.p.handover)
+        self.patch(prov.time, "sleep", nap)
+        prov.wait_handover(self.p)
+        self.assertEqual(len(naps), 6)
+        # nobody else waits: another seat0 user, a pin, no v2 in this boot, the pre-start check
+        prov.write_atomic(self.p.conf, self.conf_for("alice", 424242))
+        for seat, state, pin, limit in ((["alice", "user", 9], "pass", "", 5), (["zed", "user", 9], "fail", "", 5),
+                                        (["zed", "user", 9], "pass", "alice", 5), (["zed", "user", 9], "pass", "", 0)):
+            naps.clear()
+            self.seat[:] = seat
+            prov.write_atomic(self.p.graph_state, f"result={state}\n")
+            prov.write_atomic(self.p.override, f"SGV2_SEAT_USER={pin}\n" if pin else "")
+            prov.wait_handover(self.p, limit)
+            self.assertEqual(naps, [])
+
+    def test_moves_and_provisioning_take_turns(self):
+        import threading
+        got, held = threading.Event(), threading.Event()
+
+        def move():
+            got.set()
+            prov.handover(self.args("seat"), self.p, "gdm-greeter")
+            held.set()
+        with prov.host_lock(self.p):
+            t = threading.Thread(target=move)
+            t.start()
+            got.wait()
+            self.assertFalse(held.wait(0.2))
+            # provisioning writes its answer before it lets go
+            prov.write_atomic(self.p.conf, prov.rehost_conf(open(self.p.conf).read(), "bob", 1001))
+        t.join(5)
+        self.assertEqual(self.conf()["SGV2_USER"], "gdm-greeter")
+        self.assertEqual(self.session[0], ("stop", "bob", "bob"))
+
+    def test_activate_names_the_user_of_now(self):
+        # seat0 changed while the graph was being generated
+        prov.unlink(self.p.graph_state)
+
+        def generate(c, **k):
+            prov.write_atomic(self.p.conf, prov.rehost_conf(open(self.p.conf).read(), "bob", 1001))
+            return prov.subprocess.CompletedProcess(c, 0, "", "")
+        self.patch(prov.subprocess, "run", generate)
+        self.patch(prov, "publish_voicing_parameters", lambda p, **k: None)
+        self.assertEqual(prov.cmd_activate(self.args("activate"), self.p), 0)
+        self.assertEqual(prov.read_kv(self.p.graph_state)["user"], "bob")
+
+    def graph_user(self, wait=0):
+        """graph-user as this test's own user: the speaker graph's links."""
+        home = os.path.join(self.t, "home")
+        dirs = {d: os.path.join(home, d) for d in ("pipewire", "wireplumber")}
+        self.patch(prov, "user_conf_dirs", lambda: dirs)
+        for d, n in (("pipewire", "sgv2-j413.conf"), ("wireplumber", "60-sgv2-j413.conf")):
+            os.makedirs(os.path.join(self.p.graph, d), exist_ok=True)
+            prov.write_atomic(os.path.join(self.p.graph, d, n), "x")
+        os.makedirs(self.p.raw, exist_ok=True)
+        import gen
+        prov.write_atomic(os.path.join(self.p.raw, gen.RAW_RULES), "x")
+        self.assertEqual(prov.cmd_graph_user(types.SimpleNamespace(switch_test_wait=wait), self.p), 0)
+        d = dirs["pipewire"]
+        return [n for n in (os.listdir(d) if os.path.isdir(d) else []) if n.startswith("sgv2")]
+
+    def test_no_graph_while_the_move_is_under_way(self):
+        # conf and state already name this user, the supervisor does not run for it yet
+        me = os.getuid()
+        self.users["zed"] = me
+        self.seat[:] = ["zed", "user", 9]
+        prov.write_atomic(self.p.conf, self.conf_for("zed", me))
+        self.assertEqual(self.graph_user(), ["sgv2-j413.conf"])
+        prov.write_atomic(self.p.handover, "zed\n")
+        clock = [0.0]
+        self.patch(prov.time, "monotonic", lambda: clock[0])
+        self.patch(prov.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+        self.assertEqual(self.graph_user(wait=1), [])
+        self.assertGreaterEqual(clock[0], prov.HANDOVER_WAIT_S)
+        self.assertTrue(os.path.exists(self.late))
+        # done: the next start of the session has it, and no note is left
+        prov.unlink(self.p.handover)
+        self.assertEqual(self.graph_user(wait=1), ["sgv2-j413.conf"])
+        self.assertFalse(os.path.exists(self.late))
+        # a session that never waited is held back too
+        prov.write_atomic(self.p.handover, "zed\n")
+        self.assertEqual(self.graph_user(), [])
+        self.assertTrue(os.path.exists(self.late))
+
+    def test_a_session_that_gave_up_waiting_is_restarted(self):
+        # it starts between the new configuration and the end of the move
+        run = prov.subprocess.run
+
+        def restart(c, **k):
+            if c[:2] == ["systemctl", "restart"]:
+                prov.write_atomic(self.late, "")
+            return run(c, **k)
+        self.patch(prov.subprocess, "run", restart)
+        self.seat_event()
+        self.assertIn(("session-restart", "gdm-greeter"), self.session)
+        self.assertNotIn(("refresh", "gdm-greeter"), self.session)
+
+    def test_a_killed_move_is_made_again(self):
+        prov.write_atomic(self.p.conf, self.conf_for("gdm-greeter", 60578))
+        prov.write_atomic(self.p.handover, "gdm-greeter\n")
+        self.seat_event()
+        self.assertEqual(self.restarts(), [self.ONLY_SUPERVISOR])
+        self.assertFalse(os.path.exists(self.p.handover))
+
+    def conf_for(self, user, uid):
+        return prov.rehost_conf(open(self.p.conf).read(), user, uid)
+
+
+class HandoverStoppedSockets(Base):
+    """Sockets stopped on a closing user (logout -> greeter handover) must be
+    re-opened if the user logs back in before systemd --user exits."""
+
+    def setUp(self):
+        super().setUp()
+        self.calls, self.session = [], []
+        self.seat = ["gdm-greeter", "greeter", 5]
+        self.users = {"gdm-greeter": 60578, "alice": 1000, "bob": 1001}
+        self.managers = {
+            "alice": FakeUserManager(active={"pipewire.socket", "pipewire-pulse.socket"}),
+            "gdm-greeter": FakeUserManager(active=prov.SESSION_UNITS),
+            "bob": FakeUserManager(active=prov.SESSION_UNITS),
+        }
+        self.user_states = {"alice": "closing", "gdm-greeter": "active", "bob": "active"}
+        self.patch(prov, "by_name", lambda n: types.SimpleNamespace(
+            pw_name=n, pw_uid=self.users[n], pw_gid=1, pw_dir="/x",
+            pw_shell="/usr/bin/nologin" if n == "gdm-greeter" else "/bin/bash") if n in self.users else None)
+        self.patch(prov, "_seat0_active_session", lambda: tuple(self.seat) if self.seat else None)
+        self.patch(prov, "seat0_user", REAL_SEAT0_USER)
+        self.patch(prov, "starts_at_boot", lambda u: True)
+        self.patch(prov, "unit_state", lambda u: ("active", False, 77))
+        self.patch(prov, "refresh_session", lambda p, u, c, g: self.session.append(("refresh", u)))
+        self.patch(prov, "session_restart", lambda p, u, g: self.session.append(("session-restart", u)))
+        self.patch(prov, "late_session", lambda uid: os.path.join(self.t, f"late-{uid}"))
+        self.patch(prov, "refresh_seat_session", lambda *a, **k: self.session.append(("seat-refresh", a[1])))
+        self.patch(prov, "user_systemctl", lambda u, *a, timeout=60: self.managers[u](u, *a, timeout=timeout))
+        self.patch(prov.time, "monotonic", lambda: self.managers["alice"].now)
+        self.patch(prov.time, "sleep", lambda s: setattr(self.managers["alice"], "now", self.managers["alice"].now + s))
+        self.patch(prov.subprocess, "run", self._run)
+        for d in (self.p.etc, self.p.state, self.p.graph, self.p.mic_graph, self.p.spatial_graph):
+            os.makedirs(d, exist_ok=True)
+        rec = {"time": "now", "board": "j413", "kernel": "k", "aid": "AID13", "macos_build": "B",
+               "params_sha256": "0" * 64, "seat_how": "last seat0 user"}
+        prov.write_atomic(self.p.conf, prov.conf_text(rec, "j413", "alice", 1000, "AppleJ413", 1, self.p, ""))
+        prov.write_atomic(self.p.graph_state, "result=pass\nuser=alice\ndigest=d\nchanged_us=1\nvoicing_pre=true\n")
+        prov.write_atomic(self.p.mic_state, "result=pass\nuser=alice\nuid=1000\nchain=c\n")
+        prov.write_atomic(self.p.spatial_state, "result=pass\nuser=alice\nuid=1000\nsha256=s\n")
+
+    def _run(self, cmd, **kw):
+        self.calls.append(cmd)
+        if cmd[:2] == ["loginctl", "show-user"]:
+            return prov.subprocess.CompletedProcess(cmd, 0, self.user_states.get(cmd[2], "closing") + "\n", "")
+        return prov.subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def seat_event(self):
+        self.calls.clear()
+        self.session.clear()
+        self.assertEqual(prov.cmd_seat(self.args("seat", unit="speakerguardd-v2.service"), self.p), 0)
+
+    def test_closing_logout_restores_stopped_sockets_on_quick_relogin(self):
+        # alice logs out (State=closing); greeter takes seat0 and stops alice's sockets
+        self.seat_event()
+        alice = self.managers["alice"]
+        self.assertEqual(alice.state["pipewire.socket"], "inactive")
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "inactive")
+        self.assertFalse(os.path.exists(self.p.session_stopped))
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket,pipewire-pulse.socket"})
+        # alice logs back in within UserStopDelaySec: pipewire.service pulls in
+        # pipewire.socket, while pipewire-pulse.socket stays inactive.
+        alice.state["pipewire.socket"] = "active"
+        alice.calls.clear()
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        starts = [c[1] for c in alice.calls if c[1][0] == "start"]
+        self.assertEqual(starts, [("start", "--no-block", "pipewire-pulse.socket")])
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "active")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
+    def test_closing_logout_fresh_user_manager_is_noop(self):
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket,pipewire-pulse.socket"})
+        # systemd --user exited and restarted fresh on a later login: both sockets are already active
+        alice = self.managers["alice"]
+        alice.state["pipewire.socket"] = "active"
+        alice.state["pipewire-pulse.socket"] = "active"
+        alice.calls.clear()
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        self.assertEqual([c[1] for c in alice.calls if c[1][0] == "start"], [])
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
+    def test_closing_logout_does_not_enable_unused_pulse_socket(self):
+        self.managers["alice"] = FakeUserManager(active={"pipewire.socket"})
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket"})
+        alice = self.managers["alice"]
+        alice.state["pipewire.socket"] = "active"
+        alice.calls.clear()
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        self.assertEqual([c[1] for c in alice.calls if c[1][0] == "start"], [])
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "inactive")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
+    def test_stopped_sockets_prunes_dead_uids_and_retries_after_unreachable_bus(self):
+        # Simulate /run/user with alice (1000) alive and an old greeter (60578) gone
+        os.makedirs(os.path.join(self.p.run_user, "1000"), exist_ok=True)
+        prov.write_atomic(self.p.sockets_stopped, "60578=pipewire.socket,pipewire-pulse.socket\n")
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket,pipewire-pulse.socket"})
+        # On quick re-login while alice's user bus is momentarily unreachable, keep the record
+        alice = self.managers["alice"]
+        alice.session = False
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["alice", "user", 9]
+        self.seat_event()
+        self.assertEqual(prov.read_kv(self.p.sockets_stopped), {"1000": "pipewire.socket,pipewire-pulse.socket"})
+        # Once the bus is reachable, refresh_seat_session restores the socket and clears the record
+        alice.session = True
+        alice.state["pipewire.socket"] = "active"
+        alice.calls.clear()
+        self.patch(prov, "refresh_seat_session", REAL_REFRESH_SEAT)
+        self.patch(prov, "expected_seat_alsa_nodes", lambda *a, **k: [])
+        self.seat_event()
+        self.assertEqual([c[1] for c in alice.calls if c[1][0] == "start"],
+                         [("start", "--no-block", "pipewire-pulse.socket")])
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "active")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
+
+    def test_active_background_user_restarts_without_sockets_record(self):
+        self.user_states["alice"] = "active"
+        self.seat[:] = ["bob", "user", 9]
+        self.seat_event()
+        alice = self.managers["alice"]
+        self.assertEqual(alice.state["pipewire.socket"], "active")
+        self.assertEqual(alice.state["pipewire-pulse.socket"], "active")
+        self.assertFalse(os.path.exists(self.p.sockets_stopped))
 
 
 class SeatSessionRefresh(Base):
@@ -766,6 +1204,8 @@ class SeatSessionRefresh(Base):
         self.assertEqual(prov.seat0_session_start_us("alice"), 10727468)
         self.assertIsNone(prov.seat0_session_start_us("bob"))
         self.patch(prov.subprocess, "run", fake_run("alice", "greeter", 10727468))
+        self.assertEqual(prov.seat0_session_start_us("alice"), 10727468)
+        self.patch(prov.subprocess, "run", fake_run("alice", "background", 10727468))
         self.assertIsNone(prov.seat0_session_start_us("alice"))
         self.patch(prov.subprocess, "run", fake_run("alice", "user", 0))
         self.assertIsNone(prov.seat0_session_start_us("alice"))
@@ -893,13 +1333,14 @@ class Graph(Base):
             os.makedirs(os.path.join(a, f"card{idx}", d), exist_ok=True)
 
     def test_card_layout(self):
+        import gen
         self._cards(0, "AppleJ616HPAI", "MacBook Pro J616 HPAI", ["pcm0c"])
         self._cards(1, "AppleJ616", "MacBook Pro J616", ["pcm1p", "pcm2c"])
         self._cards(2, "AppleJ413", "MacBook Air J413", ["pcm0p", "pcm0c", "pcm1p", "pcm2c"])
         a = self.p.proc_asound
-        self.assertEqual(prov.card_layout(1, a), ("MacBook Pro J616", True))
-        self.assertEqual(prov.card_layout(2, a), ("MacBook Air J413", False))
-        self.assertEqual(prov.card_layout(7, a), (None, False))
+        self.assertEqual(prov.card_layout(1, gen.FIXTURE_DEVICES, a), ("MacBook Pro J616", True))
+        self.assertEqual(prov.card_layout(2, gen.FIXTURE_DEVICES, a), ("MacBook Air J413", False))
+        self.assertEqual(prov.card_layout(7, gen.FIXTURE_DEVICES, a), (None, False))
 
     def test_raw_rules_name_the_card_and_mark_ucm(self):
         """The speaker card's device loses its pro-audio profile; a card of
@@ -913,10 +1354,27 @@ class Graph(Base):
         self.assertIn("api.acp.disable-pro-audio = true", text)
         self.assertNotIn("asahi.hide-device", text)
         self.assertEqual(open(os.path.join(self.p.graph, gen.UCM_MARKER)).read(), "AppleJ316\n")
-        only = gen.wireplumber_raw_conf("AppleJ616", "MacBook Pro J616", True)
+        only = gen.wireplumber_raw_conf("AppleJ616", {"speaker_dev": 7, "sense_dev": 9}, "MacBook Pro J616", True)
         self.assertIn("asahi.hide-device = true", only)
         self.assertIn("node.disabled = true", only)
-        self.assertNotIn("api.alsa.card.name", gen.wireplumber_raw_conf("AppleJ616"))
+        self.assertNotIn("api.alsa.card.name", gen.wireplumber_raw_conf("AppleJ616", {"speaker_dev": 7, "sense_dev": None}))
+
+    def test_early_and_generated_rules_distinguish_duplex_pcm_directions(self):
+        import gen
+
+        card = "AppleJ316"
+        devices = {"speaker_dev": 7, "sense_dev": 12}
+        self._cards(0, card, "MacBook Pro J316", ["pcm7p", "pcm7c", "pcm12c"])
+        self.assertEqual(prov.card_layout(0, devices, self.p.proc_asound), ("MacBook Pro J316", False))
+        desc, _ = gen.machine("j316")
+        for text in (gen.wireplumber_raw_conf(card, devices), gen.wireplumber_conf("j316", dict(desc, **devices))):
+            rules = re.findall(r"\{ ([^{}]*api\.alsa\.pcm\.stream[^{}]*) \}", text)
+            self.assertEqual(len(rules), 4)
+            for direction, dev in (("playback", 7), ("capture", 12)):
+                matching = [rule for rule in rules if f'api.alsa.pcm.stream = "{direction}"' in rule]
+                self.assertEqual(len(matching), 2)
+                self.assertTrue(any(f'hw:{card},{dev}"' in rule for rule in matching))
+                self.assertTrue(any(f"alsa.device = {dev}," in rule for rule in matching))
 
     def test_raw_rules_for_every_user_from_the_start(self):
         """Provisioning writes the raw-PCM rules; every user's session links
@@ -1986,7 +2444,7 @@ class Umask(Base):
         shutil.rmtree(self.p.graph, ignore_errors=True)
         old = os.umask(0o077)
         try:
-            prov.write_raw_rules(self.p, "AppleJ316")
+            prov.write_raw_rules(self.p, "AppleJ316", {"speaker_dev": 1, "sense_dev": 2})
         finally:
             os.umask(old)
         for d in (self.p.graph, self.p.raw):
@@ -2023,7 +2481,7 @@ class Deactivate(Base):
         f = os.path.join(self.p.graph, "pipewire", "sgv2-j316.conf")
         prov.write_atomic(f, "context.modules = []\n")
         prov.write_atomic(self.p.graph_state, "result=pass\nuser=ryan\n")
-        prov.write_raw_rules(self.p, "AppleJ316")
+        prov.write_raw_rules(self.p, "AppleJ316", {"speaker_dev": 1, "sense_dev": 2})
         raw = glob.glob(os.path.join(self.p.raw, "*.conf"))
         self.assertTrue(raw)
         a = types.SimpleNamespace(graph_unit="speakerguardd-graph.service")
@@ -2100,10 +2558,11 @@ class Gate(Base):
     def checked(self, result="pass", **kw):
         sc = load("sc", "speakerguardd-selfcheck")
         rec = dict(result=result, board=prov.board_of(self.dt), kernel=os.uname().release,
-                   params_sha256=prov.sha256_file(self.p.params), wiring="synthetic-wiring")
+                   params_sha256=prov.sha256_file(self.p.params), wiring="synthetic-wiring",
+                   card="AppleJ316", speaker_dev=1, sense_dev=2)
         rec.update(kw)
         prov.write_atomic(os.path.join(self.p.state, "selfcheck.bind"), "".join(f"{k}={v}\n" for k, v in rec.items()))
-        prov.write_atomic(self.p.selfcheck_json, json.dumps({"record": rec}))
+        prov.write_atomic(self.p.selfcheck_json, json.dumps({"record": rec, "machine": rec}))
         self.assertTrue(sc.report_matches(self.p.selfcheck_json, {k: str(v) for k, v in rec.items()}) if result == "pass" else True)
 
     def test_first_boot_prepares_but_only_a_current_check_admits_v2(self):
@@ -2315,6 +2774,8 @@ class Gate(Base):
         sc = load("sc", "speakerguardd-selfcheck")
         self.board("j999")
         self.ctl({"board": "j999", "unit": "lsm2", "aid": "AID44"})
+        devices = {"speaker_dev": 7, "sense_dev": None}
+        self.patch(wiring, "speaker_devices", lambda idx, *args: devices)
         self.assertEqual(self.run_(), 0)
         fx = gen.fixture("j700")
         hw = fx["hw"]
@@ -2330,7 +2791,7 @@ class Gate(Base):
                 mock.patch.object(sc, "blob_rate", return_value=w["rate"]), \
                 mock.patch.object(sc, "find_card", return_value=(0, desc["card"])), \
                 mock.patch.object(sc.wiring, "live_card", return_value=None), \
-                mock.patch.object(sc, "pcm_ids", return_value={("Secondary", "p"): 1}) as pcm:
+                mock.patch.object(sc.wiring, "speaker_devices", return_value=devices) as pcm:
             self.assertEqual(sc.cmd_run(args), 0)
             self.assertEqual(pcm.call_count, 1)
             self.assertEqual(sc.cmd_run(args), 0)  # exact binding: no new probe
@@ -2338,9 +2799,18 @@ class Gate(Base):
             self.assertEqual(self.decide(gate_data=gen.load_gate()), True)
             self.assertEqual(sc.cmd_generate(args), 0)
             with open(os.path.join(args.pipewire_dir, "sgv2-j999.conf")) as f:
-                self.assertIn("sgv2#voicing", f.read())
+                text = f.read()
+                self.assertIn("sgv2#voicing", text)
+                self.assertIn("DEV=7", text)
+                self.assertNotIn("DEV=1", text)
             with open(os.path.join(args.wireplumber_dir, "60-sgv2-j999.conf")) as f:
-                self.assertIn("node.software-dsp.rules = []", f.read())
+                text = f.read()
+                self.assertIn("node.software-dsp.rules = []", text)
+                self.assertIn("alsa.device = 7", text)
+                self.assertNotIn("alsa.device = 1", text)
+            self.assertIn("--pcm 7", prov.read_kv(self.p.conf)["SGV2_ARGS"])
+            with open(os.path.join(self.p.raw, gen.RAW_RULES)) as f:
+                self.assertIn("alsa.device = 7", f.read())
             # The speaker tables are read by the speaker identity the record's
             # wiring carries (the bundle's AID): a 4-lane AID13 bound on this
             # 2-amp Mac refuses its voicing, and a record without one cannot
@@ -2350,6 +2820,12 @@ class Gate(Base):
                 saved = f.read()
             with open(self.p.report) as f:
                 prov_saved = f.read()
+            report = json.loads(saved)
+            report["machine"]["speaker_dev"] = 8
+            with open(record, "w") as f:
+                json.dump(report, f)
+            with self.assertRaisesRegex(SystemExit, "speaker_dev changed"):
+                sc.cmd_generate(args)
             for aid in ("AID13", None):
                 report = json.loads(saved)
                 report["wiring"]["aid"] = aid
@@ -2428,7 +2904,7 @@ class Gate(Base):
                 mock.patch.object(sc, "active", side_effect=tested):
             self.assertEqual(sc.cmd_run(args), 0)
             want = prov.read_kv(self.p.deferred)
-            self.assertEqual(set(want), {"version", *sc.BOUND, "card"})
+            self.assertEqual(set(want), {"version", *sc.BOUND, *wiring.SPEAKER_ENDPOINT_FIELDS})
             self.assertEqual(want["card"], desc["card"])
             self.assertEqual((want["version"], want["board"], want["kernel"], want["wiring"], want["audio"]),
                              (str(sc.VERSION), "j999", os.uname().release, w["hash"], "a-before-login"))
@@ -2438,6 +2914,12 @@ class Gate(Base):
             self.assertEqual(sc.cmd_run(args), 0)
         self.assertEqual(seen[0]["audio"], "a-after-login")
         self.assertTrue(prov.deferral_satisfied(self.p))
+        for field in ("speaker_dev", "sense_dev"):
+            with self.subTest(field=field):
+                want = prov.read_kv(self.p.deferred)
+                self.pending("".join(f"{k}={7 if k == field else v}\n" for k, v in want.items()))
+                self.assertFalse(prov.deferral_satisfied(self.p))
+                self.pending("".join(f"{k}={v}\n" for k, v in want.items()))
 
     def test_refusal_or_compiler_failure_stays_muted(self):
         self.board("j999")
