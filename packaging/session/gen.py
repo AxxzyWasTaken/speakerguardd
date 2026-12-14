@@ -279,6 +279,9 @@ def butterworth_q(order):
     return [1.0 / (2.0 * math.sin((2 * k - 1) * math.pi / (2 * order))) for k in range(1, order // 2 + 1)]
 
 
+# Keep both internal playback stages out of WirePlumber mixer restore.
+# A stale stream mute would otherwise silence the chain even when the
+# user-facing speaker sink is unmuted and protection has been granted.
 def voicing_conf(m, c, w, spatial=False):
     """One stereo chain, in unit-lane order, mapped to physical AUX ports
     with the same map as the protection input. Volume is handled by the
@@ -398,6 +401,7 @@ def voicing_conf(m, c, w, spatial=False):
            }}
            playback.props = {{
                node.name = "sgv2.voicing.{m}.out"
+               state.restore-props = false
                target.object = "{PROTECT_INPUT}"
                audio.rate = {c['rate']}
                audio.channels = {amps}
@@ -691,6 +695,7 @@ context.modules = [
             }}
             playback.props = {{
                 node.name          = "{n['protect_out']}"
+                state.restore-props = false
                 node.description   = "{c['name']} speaker protection output"
                 audio.rate         = {c['rate']}
                 audio.channels     = {amps}
