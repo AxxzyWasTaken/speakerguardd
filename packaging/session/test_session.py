@@ -6,12 +6,17 @@
 import errno
 import importlib.machinery
 import importlib.util
+import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _loader = importlib.machinery.SourceFileLoader("sgs", os.path.join(HERE, "speakerguardd-session"))
@@ -874,6 +879,77 @@ class Memo(unittest.TestCase):
 
 
 class Generated(unittest.TestCase):
+    def test_only_internal_speaker_streams_opt_out_of_saved_mixer_state(self):
+        for m in gen.machines():
+            c, w = voiced(m)
+            for pre in (False, True):
+                text = gen.pipewire_conf(m, c, w, voicing_pre=pre)
+                outputs = re.findall(r"playback\.props = \{([^}]*)\}", text)
+                expected = [gen.names(m)["protect_out"]]
+                if pre:
+                    expected.extend([f"sgv2.voicing.{m}.out"] * (1 + int(gen.spatial_variant(c))))
+                self.assertEqual([re.search(r'node.name\s*= "([^"]+)"', o)[1] for o in outputs], expected, m)
+                self.assertEqual(text.count("state.restore-props"), len(outputs), m)
+                for output in outputs:
+                    self.assertIn("state.restore-props = false", output, m)
+
+    @unittest.skipUnless(os.environ.get("SGV2_TEST_WIREPLUMBER") == "1",
+                         "set SGV2_TEST_WIREPLUMBER=1 to replay with WirePlumber 0.5 and PipeWire")
+    def test_stale_mutes_on_session_start(self):
+        # Run policy alone on a private server. Stand in for each playback
+        # stream with an unconnected loopback, without opening any devices.
+        m = next(iter(MACHINES))
+        text = gen.pipewire_conf(m, *voiced(m), voicing_pre=True)
+        streams = {"control": ""}
+        for props in re.findall(r"playback\.props = \{([^}]*)\}", text):
+            name = re.search(r'node.name\s*= "([^"]+)"', props)[1]
+            streams[name] = " ".join(re.findall(r"state\.restore-props\s*=\s*\w+", props))
+        self.assertEqual(len(streams), 3)
+
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            env = dict(PATH=os.environ["PATH"], HOME=root, XDG_RUNTIME_DIR=root,
+                       PIPEWIRE_RUNTIME_DIR=root, DBUS_SESSION_BUS_ADDRESS=f"unix:path={root}/no-bus")
+            state = Path(root, ".local/state/wireplumber")
+            state.mkdir(parents=True)
+            (state / "stream-properties").write_text("[stream-properties]\n" + "".join(
+                f'Output/Audio:media.name:{name}={{"mute":true}}\n' for name in streams))
+            conf = Path(root, ".config/wireplumber/wireplumber.conf.d")
+            conf.mkdir(parents=True)
+            (conf / "00-policy.conf").write_text(
+                "wireplumber.profiles = { policy = { support.dbus = disabled "
+                "support.portal-permissionstore = disabled support.logind = disabled } }\n")
+
+            def launch(*args):
+                proc = stack.enter_context(subprocess.Popen(args, env=env))
+                stack.callback(proc.kill)
+
+            launch("pipewire")
+            deadline = time.monotonic() + 5
+            while not Path(root, "pipewire-0").exists():
+                self.assertLess(time.monotonic(), deadline, "PipeWire failed to start")
+                time.sleep(0.05)
+            launch("wireplumber", "-p", "policy")
+            # Start the control last. Its mute proves the policy read the file.
+            for name, props in reversed(streams.items()):
+                launch("pw-loopback", "-n", name, "-i", "node.autoconnect=false node.passive=true",
+                       "-o", f"node.autoconnect=false node.name={name} media.name={name} {props}")
+            while True:
+                objects = json.loads(subprocess.check_output(["pw-dump"], env=env, timeout=5))
+                self.assertFalse(any(o["type"].endswith((":Device", ":Link")) for o in objects))
+                muted = {}
+                for obj in objects:
+                    if obj["type"].endswith(":Node"):
+                        info = obj["info"]
+                        name = info["props"].get("node.name")
+                        for params in info["params"].get("Props", []):
+                            if name in streams and "mute" in params:
+                                muted[name] = params["mute"]
+                if muted.get("control") and muted.keys() == streams.keys():
+                    break
+                self.assertLess(time.monotonic(), deadline, muted)
+                time.sleep(0.05)
+            self.assertEqual(muted, {name: name == "control" for name in streams})
+
     def test_voicing_gate_is_per_physical_board_and_default_off(self):
         self.assertFalse(gen.voicing_enabled("j616s", {}))
         self.assertTrue(gen.voicing_enabled("j616s", {"voicing_pre": {"j616s": True}}))
